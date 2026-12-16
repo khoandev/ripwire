@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Upstream Ripwire version (e.g. v0.7.1)"
+        description: "Upstream Ripwire version (e.g. v0.7.2)"
         required: true
         type: string
 
@@ -18,15 +18,23 @@ concurrency:
 
 jobs:
   build:
-    name: Build macOS Intel x86_64
+    name: Build macOS Intel
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 60
+
+    env:
+      VERSION: ${{ inputs.version }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 5G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_COMPRESSION: true
 
     steps:
-      # 1. Validate version
+      # --------------------------------------------------
+      # 1. Validate input
+      # --------------------------------------------------
       - name: Validate version
-        env:
-          VERSION: ${{ inputs.version }}
+        shell: bash
         run: |
           set -euo pipefail
 
@@ -35,10 +43,18 @@ jobs:
             exit 1
           fi
 
-          echo "Building Ripwire $VERSION"
+      # --------------------------------------------------
+      # 2. Checkout this fork
+      # --------------------------------------------------
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
 
-      # 2. Checkout upstream source
-      - name: Checkout upstream
+      # --------------------------------------------------
+      # 3. Checkout upstream source
+      # --------------------------------------------------
+      - name: Checkout upstream Ripwire
         uses: actions/checkout@v4
         with:
           repository: redhat-et/ripwire
@@ -46,197 +62,282 @@ jobs:
           path: source
           persist-credentials: false
 
-      # 3. Verify runner
-      - name: Verify Intel runner
+      # --------------------------------------------------
+      # 4. Verify Intel runner
+      # --------------------------------------------------
+      - name: Verify runner
+        shell: bash
         run: |
           set -euo pipefail
 
           echo "Architecture: $(uname -m)"
           echo "macOS: $(sw_vers -productVersion)"
+          echo "CPU cores: $(sysctl -n hw.ncpu)"
 
-          test "$(uname -m)" = "x86_64"
+          if [[ "$(uname -m)" != "x86_64" ]]; then
+            echo "::error::Expected x86_64 runner"
+            exit 1
+          fi
 
-          clang++ --version
+          echo "Upstream commit:"
+          git -C source rev-parse HEAD
+
+      # --------------------------------------------------
+      # 5. Install build tools
+      # --------------------------------------------------
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! command -v ccache >/dev/null 2>&1; then
+            brew install ccache
+          fi
+
+          if ! command -v ninja >/dev/null 2>&1; then
+            brew install ninja
+          fi
+
+          ccache --version
+          ninja --version
           cmake --version
 
-      # 4. Configure
+      # --------------------------------------------------
+      # 6. Restore compiler cache
+      # --------------------------------------------------
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: >-
+            ${{ runner.os }}-ripwire-ccache-x86_64-${{ inputs.version }}-${{ hashFiles('source/CMakeLists.txt', 'source/cmake/**') }}
+          restore-keys: |
+            ${{ runner.os }}-ripwire-ccache-x86_64-
+
+      # --------------------------------------------------
+      # 7. Configure ccache
+      # --------------------------------------------------
+      - name: Configure ccache
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$CCACHE_DIR"
+
+          ccache --set-config=max_size="$CCACHE_MAXSIZE"
+          ccache --set-config=compiler_check="$CCACHE_COMPILERCHECK"
+          ccache --set-config=compression="$CCACHE_COMPRESSION"
+
+          ccache --zero-stats
+          ccache --show-config
+
+      # --------------------------------------------------
+      # 8. Configure CMake
+      # --------------------------------------------------
       - name: Configure CMake
+        shell: bash
         run: |
           set -euo pipefail
 
           cmake -S source -B source/build-release \
+            -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DRIPWIRE_NATIVE=OFF
 
-      # 5. Build
-      - name: Build
+      # --------------------------------------------------
+      # 9. Build
+      # --------------------------------------------------
+      - name: Build Ripwire
+        shell: bash
         run: |
           set -euo pipefail
+
+          JOBS="$(sysctl -n hw.ncpu)"
+
+          # Avoid excessive parallel compilation.
+          if (( JOBS > 4 )); then
+            JOBS=4
+          fi
+
+          echo "Building with $JOBS parallel jobs"
 
           cmake --build source/build-release \
-            --parallel 2
+            --parallel "$JOBS" \
+            --verbose
 
-      # 6. Test binary
+      # --------------------------------------------------
+      # 10. Show compiler cache statistics
+      # --------------------------------------------------
+      - name: Show ccache statistics
+        if: always()
+        shell: bash
+        run: |
+          ccache --show-stats || true
+
+      # --------------------------------------------------
+      # 11. Test binary
+      # --------------------------------------------------
       - name: Test binary
+        shell: bash
         run: |
           set -euo pipefail
 
-          BIN="source/build-release/ripwire"
+          BINARY="source/build-release/ripwire"
 
-          test -x "$BIN"
+          if [[ ! -x "$BINARY" ]]; then
+            echo "::error::Ripwire binary not found"
+            find source/build-release -type f -name 'ripwire' -print
+            exit 1
+          fi
 
-          echo "=== Binary information ==="
-          file "$BIN"
+          echo "Binary information:"
+          file "$BINARY"
+          lipo -archs "$BINARY"
 
-          echo "=== Architecture ==="
-          ARCHS=$(lipo -archs "$BIN")
-          echo "$ARCHS"
+          if ! lipo -archs "$BINARY" | grep -qw x86_64; then
+            echo "::error::Binary is not x86_64"
+            exit 1
+          fi
 
-          echo "$ARCHS" | grep -qw x86_64
+          echo "Build deployment target:"
+          otool -l "$BINARY" | grep -A5 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' || true
 
-          echo "=== macOS deployment target ==="
-          otool -l "$BIN" | grep -A5 -E \
-            'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' || true
+          "$BINARY" --version
+          "$BINARY" --help >/dev/null
 
-          echo "=== Version ==="
-          "$BIN" --version
-
-          echo "=== Help ==="
-          "$BIN" --help
-
-      # 7. Package
-      - name: Package binary
-        env:
-          VERSION: ${{ inputs.version }}
+      # --------------------------------------------------
+      # 12. Package release
+      # --------------------------------------------------
+      - name: Package release
+        shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p dist
+          BINARY="source/build-release/ripwire"
+          DIST="dist"
 
-          cp source/build-release/ripwire dist/ripwire
+          mkdir -p "$DIST"
 
-          cd dist
+          cp "$BINARY" "$DIST/ripwire"
+          chmod +x "$DIST/ripwire"
 
-          BINARY="ripwire-${VERSION}-macos-x86_64"
-          ARCHIVE="${BINARY}.tar.gz"
+          cp "$BINARY" "$DIST/ripwire-${VERSION}-macos-x86_64"
+          chmod +x "$DIST/ripwire-${VERSION}-macos-x86_64"
 
-          cp ripwire "$BINARY"
+          tar -czf \
+            "$DIST/ripwire-${VERSION}-macos-x86_64.tar.gz" \
+            -C "$DIST" ripwire
 
-          tar -czf "$ARCHIVE" ripwire
+          cd "$DIST"
 
           shasum -a 256 \
-            "$BINARY" \
-            "$ARCHIVE" \
+            "ripwire" \
+            "ripwire-${VERSION}-macos-x86_64" \
+            "ripwire-${VERSION}-macos-x86_64.tar.gz" \
             > SHA256SUMS
 
-          echo "=== Release files ==="
+          echo "Release files:"
           ls -lh
 
-          echo "=== SHA256 ==="
           cat SHA256SUMS
 
-      # 8. Prepare release notes
+      # --------------------------------------------------
+      # 13. Prepare release notes
+      # --------------------------------------------------
       - name: Prepare release notes
-        env:
-          VERSION: ${{ inputs.version }}
+        shell: bash
         run: |
           set -euo pipefail
 
-          SOURCE_SHA=$(git -C source rev-parse HEAD)
+          SOURCE_SHA="$(git -C source rev-parse HEAD)"
 
           cat > dist/RELEASE_NOTES.md <<EOF
-          ## Ripwire ${VERSION} - macOS Intel
+          # Ripwire ${VERSION} - macOS Intel
 
           Intel x86_64 build of upstream Ripwire.
 
-          ### Build information
+          ## Build information
 
+          - Upstream: https://github.com/redhat-et/ripwire
+          - Upstream version: ${VERSION}
+          - Upstream commit: ${SOURCE_SHA}
           - Architecture: x86_64
-          - Compiler: AppleClang
-          - Build type: Release
           - CPU target: x86-64-v3
-          - RIPWIRE_NATIVE: OFF
-          - Deployment target: macOS 12.0
-          - Build runner: macos-15-intel
+          - macOS deployment target: 12.0
+          - Build type: Release
+          - Compiler cache: ccache
+          - Generator: Ninja
 
-          ### Upstream
+          ## Compatibility
 
-          - Repository: https://github.com/redhat-et/ripwire
-          - Version: ${VERSION}
-          - Source commit: ${SOURCE_SHA}
+          This build targets x86-64-v3 CPUs. It is not intended for
+          older Intel CPUs that lack the required instruction set.
 
-          ### Installation
+          The macOS deployment target is set to 12.0. Please test
+          on macOS Monterey before relying on compatibility.
+
+          ## Installation
 
           Download and extract the archive:
 
           \`\`\`bash
-          tar -xzf ${VERSION}-macos-x86_64.tar.gz
+          tar -xzf ripwire-${VERSION}-macos-x86_64.tar.gz
           chmod +x ripwire
           ./ripwire --version
           \`\`\`
 
-          ### Checksums
+          Verify checksums:
 
-          Verify using SHA256SUMS.
+          \`\`\`bash
+          shasum -a 256 -c SHA256SUMS
+          \`\`\`
           EOF
 
-      # 9. Publish release
-      - name: Publish GitHub Release
+      # --------------------------------------------------
+      # 14. Publish release to this fork
+      # --------------------------------------------------
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
+        shell: bash
         run: |
           set -euo pipefail
 
           RELEASE_TAG="${VERSION}-macos-intel"
           RELEASE_TITLE="Ripwire ${VERSION} - macOS Intel"
 
-          NOTES="dist/RELEASE_NOTES.md"
+          if gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
 
-          echo "=== Publishing ${RELEASE_TAG} ==="
+            echo "Updating existing release: $RELEASE_TAG"
 
-          # Fail early if token cannot write releases.
-          gh api \
-            --method GET \
-            "repos/${GITHUB_REPOSITORY}" \
-            --jq '.full_name' >/dev/null
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TITLE" \
+              --notes-file dist/RELEASE_NOTES.md
 
-          gh release view "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            >/dev/null 2>&1 || RELEASE_EXISTS=false
+          else
 
-          if [[ "${RELEASE_EXISTS:-}" == "false" ]]; then
-
-            echo "Creating new release..."
+            echo "Creating release: $RELEASE_TAG"
 
             gh release create "$RELEASE_TAG" \
               --repo "$GITHUB_REPOSITORY" \
               --target "$GITHUB_SHA" \
               --title "$RELEASE_TITLE" \
-              --notes-file "$NOTES"
-
-          else
-
-            echo "Updating existing release..."
-
-            gh release edit "$RELEASE_TAG" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$RELEASE_TITLE" \
-              --notes-file "$NOTES"
-
+              --notes-file dist/RELEASE_NOTES.md
           fi
 
-          # Upload or replace existing assets.
           gh release upload "$RELEASE_TAG" \
-            dist/"${VERSION}"-macos-x86_64 \
-            dist/"${VERSION}"-macos-x86_64.tar.gz \
+            dist/ripwire \
+            "dist/ripwire-${VERSION}-macos-x86_64" \
+            "dist/ripwire-${VERSION}-macos-x86_64.tar.gz" \
             dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
 
-          echo "=== Release published ==="
-
-          gh release view "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json url,name,assets
+          echo "Release published successfully:"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
