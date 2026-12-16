@@ -1,0 +1,107 @@
+
+name: Build & Release Ripwire Intel
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream version (e.g. v0.7.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build macOS Intel x86_64
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Validate version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version tag: $VERSION"
+            exit 1
+          fi
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: redhat-et/ripwire
+          ref: ${{ inputs.version }}
+          path: source
+          persist-credentials: false
+
+      - name: Verify Intel runner
+        run: |
+          test "$(uname -m)" = "x86_64"
+          clang++ --version
+          cmake --version
+
+      - name: Configure
+        run: |
+          cmake -S source -B source/build-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRIPWIRE_NATIVE=ON
+
+      - name: Build
+        run: |
+          cmake --build source/build-release --parallel 2
+
+      - name: Test binary
+        run: |
+          BIN="source/build-release/ripwire"
+
+          test -x "$BIN"
+          file "$BIN"
+          lipo -archs "$BIN" | grep -qw x86_64
+          "$BIN" --version
+          "$BIN" --help
+
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p dist
+
+          cp source/build-release/ripwire \
+            dist/ripwire-macos-x86_64
+
+          cd dist
+
+          tar -czf ripwire-macos-x86_64.tar.gz \
+            ripwire-macos-x86_64
+
+          shasum -a 256 \
+            ripwire-macos-x86_64 \
+            ripwire-macos-x86_64.tar.gz \
+            > SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          RELEASE_TAG="${VERSION}-macos-intel"
+
+          # Get the actual upstream source commit
+          SOURCE_SHA=$(git -C source rev-parse HEAD)
+
+          gh release create "$RELEASE_TAG" \
+            dist/ripwire-macos-x86_64 \
+            dist/ripwire-macos-x86_64.tar.gz \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" \
+            --title "Ripwire ${VERSION} - macOS Intel" \
+            --notes "Intel x86_64 build of upstream redhat-et/ripwire ${VERSION}.
+
+          Built natively on macOS Intel.
+          Architecture: x86_64
+          CPU target: native (RIPWIRE_NATIVE=ON)
+
+          Source: https://github.com/redhat-et/ripwire/tree/${VERSION}"
